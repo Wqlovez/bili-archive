@@ -1,0 +1,21 @@
+视频归档 — 随附 FFmpeg 说明
+================================
+
+本应用随附以下两个未经修改的 FFmpeg 可执行文件，用于把 Bilibili DASH 视频轨与音轨无重编码封装为 MP4，并校验输出媒体信息：
+
+  ffmpeg.exe
+  ffprobe.exe
+
+二进制版本：9.1-essentials_build-www.gyan.dev
+发行来源：  https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip
+获取日期：  2026-12-26
+
+许可证：GNU General Public License v3（GPL v3）
+完整许可证文本：同目录的 FFMPEG-LICENSE.txt。
+
+对应源码：  https://github.com/FFmpeg/FFmpeg/commit/74e4393595
+上游项目：  https://ffmpeg.org/
+构建说明：  同目录的 FFMPEG-README.txt（由 gyan.dev 构建包原样附带）
+
+本应用仅通过带参数数组的系统进程调用这两个程序，不修改它们，也不把 FFmpeg 作为链接库静态链接进应用。
+如需再分发本安装包，请一并保留本说明、FFMPEG-LICENSE.txt、FFMPEG-README.txt，并遵守 GPL v3 关于源码提供的义务。

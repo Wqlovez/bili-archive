@@ -1,0 +1,134 @@
+:root {
+  font-family: "Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC", "Noto Sans SC", "Segoe UI", sans-serif;
+  color: #1c2a44;
+  background: #edf3fb;
+  font-synthesis: none;
+  text-rendering: optimizeLegibility;
+  -webkit-font-smoothing: antialiased;
+  --blue: #2464e8;
+  --line: #e1e8f2;
+  --field-border: #d3deed;
+  --focus-ring: 0 0 0 3px rgba(37, 99, 232, 0.16);
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#app {
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  overflow: hidden;
+}
+
+body {
+  background: #edf3fb;
+  color: #1c2a44;
+  font-size: 15px;
+  line-height: 1.5;
+}
+
+button,
+input,
+select {
+  font-family: inherit;
+}
+
+button {
+  -webkit-tap-highlight-color: transparent;
+}
+
+button:not(:disabled) {
+  cursor: pointer;
+}
+
+button:focus-visible,
+[role="button"]:focus-visible,
+[role="option"]:focus-visible {
+  outline: 2px solid #2d6be8;
+  outline-offset: 2px;
+}
+
+input::selection {
+  background: #cfe0ff;
+}
+
+::selection {
+  background: #cfe0ff;
+}
+
+code {
+  font-family: "Cascadia Code", "Cascadia Mono", Consolas, monospace;
+}
+
+.app-shell {
+  width: 100vw;
+  height: 100vh;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  background: #edf3fb;
+}
+
+.main-area {
+  flex: 1 1 auto;
+  min-height: 0;
+  position: relative;
+  overflow: hidden;
+  background:
+    radial-gradient(1100px 360px at 52% -150px, rgba(255, 255, 255, 0.92) 0%, rgba(246, 250, 255, 0.45) 50%, rgba(237, 243, 251, 0) 100%),
+    linear-gradient(180deg, #eff4fc 0%, #eaf1fb 100%);
+}
+
+/* Slim, unobtrusive scrollbars for lists and dialogs. */
+.table-body,
+.candidate-popover,
+.history-table-wrap,
+.dialog-body,
+.banner,
+.banner-stack {
+  scrollbar-width: thin;
+  scrollbar-color: #c4d2e7 transparent;
+}
+
+.table-body::-webkit-scrollbar,
+.candidate-popover::-webkit-scrollbar,
+.history-table-wrap::-webkit-scrollbar,
+.dialog-body::-webkit-scrollbar,
+.banner::-webkit-scrollbar,
+.banner-stack::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+.table-body::-webkit-scrollbar-thumb,
+.candidate-popover::-webkit-scrollbar-thumb,
+.history-table-wrap::-webkit-scrollbar-thumb,
+.dialog-body::-webkit-scrollbar-thumb,
+.banner::-webkit-scrollbar-thumb,
+.banner-stack::-webkit-scrollbar-thumb {
+  background: #c5d3e7;
+  border-radius: 999px;
+  border: 2px solid transparent;
+  background-clip: content-box;
+}
+
+.table-body::-webkit-scrollbar-thumb:hover,
+.candidate-popover::-webkit-scrollbar-thumb:hover,
+.history-table-wrap::-webkit-scrollbar-thumb:hover,
+.dialog-body::-webkit-scrollbar-thumb:hover {
+  background: #a9bddb;
+  border: 2px solid transparent;
+  background-clip: content-box;
+}
+
+.table-body::-webkit-scrollbar-corner,
+.history-table-wrap::-webkit-scrollbar-corner,
+.dialog-body::-webkit-scrollbar-corner {
+  background: transparent;
+}

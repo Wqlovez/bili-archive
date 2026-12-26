@@ -1,0 +1,57 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "视频归档",
+  "version": "0.1.0",
+  "identifier": "local.bili-archive.desktop",
+  "build": {
+    "beforeDevCommand": "npm run dev",
+    "devUrl": "http://127.0.0.1:1420",
+    "beforeBuildCommand": "npm run build",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "视频归档",
+        "width": 1240,
+        "height": 820,
+        "minWidth": 1040,
+        "minHeight": 720,
+        "center": true,
+        "decorations": false,
+        "resizable": true,
+        "backgroundColor": "#EEF3FB"
+      }
+    ],
+    "security": {
+      "csp": null
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["nsis"],
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.ico"
+    ],
+    "externalBin": ["binaries/ffmpeg", "binaries/ffprobe"],
+    "resources": [
+      "resources/FFMPEG-LICENSE.txt",
+      "resources/FFMPEG-README.txt",
+      "resources/FFMPEG-NOTICE.txt"
+    ],
+    "shortDescription": "按 UP 主与北京时间年月归档 B 站公开投稿",
+    "longDescription": "输入 B 站 UP 主并确认 UID，选择年份、月份和 Windows 文件夹，生成两份工作表的 Excel 清单，再按发布时间从早到晚串行下载、合并并校验 MP4。任务、断点和文件索引保存在本机。",
+    "copyright": "Copyright © 2026 Bili Archive",
+    "windows": {
+      "nsis": {
+        "installMode": "currentUser",
+        "languages": ["SimpChinese"],
+        "displayLanguageSelector": false
+      }
+    }
+  }
+}

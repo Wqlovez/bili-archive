@@ -1,0 +1,18 @@
+/node_modules
+/dist
+/src-tauri/target
+/artifacts
+/output
+!/output/.gitkeep
+*.log
+*.db
+*.db-shm
+*.db-wal
+
+# FFmpeg sidecars: ~105 MiB each, above GitHub's 100 MiB per-file limit.
+# Fetch them with scripts/fetch-ffmpeg.ps1 before building.
+/src-tauri/binaries/*.exe
+
+# Python helper caches (tools/)
+__pycache__/
+*.pyc
