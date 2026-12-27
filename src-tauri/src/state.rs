@@ -1,7 +1,7 @@
 use crate::bili::BiliClient;
 use crate::db;
 use crate::ffmpeg::Tools;
-use crate::model::JobSnapshot;
+use crate::model::{DeleteJobRequest, DeleteJobResult, Job, JobOverview, JobSnapshot};
 use rusqlite::Connection;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -39,6 +39,9 @@ pub struct Inner {
     pub bili: BiliClient,
     pub tools: Result<Tools, String>,
     pub active: Mutex<Option<Arc<JobControl>>>,
+    /// At most one scan command may run at a time. The UI supplies the scan id
+    /// used by both scan events and `cancel_scan`.
+    pub scan_control: Mutex<Option<(String, Arc<AtomicBool>)>>,
     pub speed: Mutex<Option<(String, u64)>>,
     pub data_dir: PathBuf,
     pub db_path: PathBuf,
@@ -77,6 +80,36 @@ impl AppState {
         }
     }
 
+    pub fn try_begin_scan(&self, scan_id: &str) -> Result<Arc<AtomicBool>, String> {
+        let mut slot = self.inner.scan_control.lock().map_err(|_| "扫描控制锁异常".to_string())?;
+        if let Some((id, _)) = slot.as_ref() {
+            return Err(format!("已有扫描任务（{}）正在进行，请先取消或等待完成", short_id(id)));
+        }
+        let flag = Arc::new(AtomicBool::new(false));
+        *slot = Some((scan_id.to_string(), flag.clone()));
+        Ok(flag)
+    }
+
+    pub fn cancel_scan(&self, scan_id: &str) -> Result<(), String> {
+        let slot = self.inner.scan_control.lock().map_err(|_| "扫描控制锁异常".to_string())?;
+        match slot.as_ref() {
+            Some((id, flag)) if id == scan_id => {
+                flag.store(true, Ordering::SeqCst);
+                Ok(())
+            }
+            Some(_) => Err("扫描编号不匹配，不能取消其他扫描".into()),
+            None => Err("当前没有正在进行的扫描".into()),
+        }
+    }
+
+    pub fn finish_scan(&self, scan_id: &str) {
+        if let Ok(mut slot) = self.inner.scan_control.lock() {
+            if slot.as_ref().map(|(id, _)| id == scan_id).unwrap_or(false) {
+                *slot = None;
+            }
+        }
+    }
+
     pub fn set_speed(&self, job_id: &str, bps: u64) {
         if let Ok(mut speed) = self.inner.speed.lock() {
             *speed = Some((job_id.to_string(), bps));
@@ -101,8 +134,49 @@ impl AppState {
     }
 
     pub fn snapshot(&self, job_id: &str) -> Result<JobSnapshot, String> {
-        let conn = self.lock_db()?;
-        db::snapshot_with_speed(&conn, job_id, self.speed_for(job_id))
+        let active_id = self.active_job_id();
+        let mut snapshot = {
+            let conn = self.lock_db()?;
+            db::snapshot_with_speed(&conn, job_id, self.speed_for(job_id))?
+        };
+        Self::annotate_job(&mut snapshot.job, active_id.as_deref());
+        Ok(snapshot)
+    }
+
+    pub fn active_job_id(&self) -> Option<String> {
+        self.inner.active.lock().ok().and_then(|a| a.as_ref().map(|c| c.job_id.clone()))
+    }
+
+    fn annotate_job(job: &mut Job, active_id: Option<&str>) {
+        let reason = db::deletion_block_reason(&job.state, active_id == Some(job.job_id.as_str()));
+        job.can_delete = reason.is_none();
+        job.blocked_reason = reason;
+    }
+
+    /// List task records for the UI with current revision and deletion
+    /// eligibility. The active scheduler id is read before any DB lock.
+    pub fn list_jobs(&self) -> Result<Vec<JobOverview>, String> {
+        let active_id = self.active_job_id();
+        let mut jobs = {
+            let conn = self.lock_db()?;
+            db::list_overviews(&conn)?
+        };
+        for overview in &mut jobs {
+            Self::annotate_job(&mut overview.job, active_id.as_deref());
+        }
+        Ok(jobs)
+    }
+
+    /// Delete explicitly selected records while holding the same scheduling
+    /// lock used by downloads. DB transaction/revision checks are in db.rs.
+    pub fn delete_job_records(&self, items: &[DeleteJobRequest]) -> Result<DeleteJobResult, String> {
+        let active = self.inner.active.lock().map_err(|_| "任务调度锁异常".to_string())?;
+        let active_id = active.as_ref().map(|c| c.job_id.as_str());
+        let mut conn = self.lock_db()?;
+        let result = db::delete_job_records(&mut conn, items, active_id)?;
+        drop(conn);
+        drop(active);
+        Ok(result)
     }
 
     /// Read the current database state and broadcast it to the UI.

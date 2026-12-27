@@ -1,4 +1,4 @@
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -28,6 +28,11 @@ pub struct Job {
     pub own_count: u64,
     pub collab_excluded: u64,
     pub pages_scanned: u32,
+    /// Monotonically increasing optimistic-concurrency revision. Updated by a
+    /// database trigger on every job write; old rows start at 1.
+    pub revision: i64,
+    pub can_delete: bool,
+    pub blocked_reason: Option<String>,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -118,6 +123,19 @@ pub struct JobOverview {
     pub summary: Summary,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeleteJobRequest {
+    pub job_id: String,
+    pub revision: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeleteJobResult {
+    pub deleted_ids: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ScanProgress {
@@ -130,6 +148,32 @@ pub struct ScanProgress {
     pub verified: u64,
     pub to_verify: u64,
     pub included: u64,
+}
+
+/// One row/change in the v0.4 streaming preview. `state` is one of
+/// `cached`, `pending`, `confirmed` or `removed`.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScanPreviewRow {
+    pub bvid: String,
+    pub title: String,
+    pub pubdate: i64,
+    pub page_url: String,
+    pub part_count: u32,
+    pub verified_at: Option<i64>,
+    pub state: String,
+    pub stale: bool,
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScanPreviewEvent {
+    pub scan_id: String,
+    pub seq: u64,
+    pub source: String,
+    pub verified_at: Option<i64>,
+    pub rows: Vec<ScanPreviewRow>,
 }
 
 #[derive(Debug, Clone, Serialize)]

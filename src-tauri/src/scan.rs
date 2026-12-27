@@ -1,8 +1,8 @@
 //! Two-pass space scan, per-video detail verification and preview persistence.
 
-use crate::bili::{BiliClient, BiliError, SpaceItem, VideoDetail};
+use crate::bili::{BiliClient, BiliError, ErrorKind, SpaceItem, SpacePage, VideoDetail};
 use crate::db;
-use crate::model::{JobSnapshot, ScanProgress};
+use crate::model::{JobSnapshot, ScanPreviewEvent, ScanPreviewRow, ScanProgress};
 use chrono::NaiveDate;
 use futures_util::stream::{self, StreamExt};
 use rusqlite::{params, Connection};
@@ -11,7 +11,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
 
 const PAGE_SIZE: u32 = 40;
@@ -20,8 +20,27 @@ const BEIJING_OFFSET: i64 = 8 * 3600;
 /// deliberately conservative. Speed comes from bounded detail concurrency and
 /// pacing, never from skipping required detail verification or pagination.
 const PAGE_DELAY_MS: u64 = 1300;
-const ROUND_DELAY_MS: u64 = 1200;
 const DETAIL_WORKERS: usize = 3;
+/// Error string returned to the UI when a scan was explicitly cancelled.
+pub const SCAN_CANCELLED: &str = "SCAN_CANCELLED";
+
+fn scan_api_error(e: BiliError) -> String {
+    if e.kind == ErrorKind::Cancelled { SCAN_CANCELLED.to_string() } else { e.user_message() }
+}
+
+/// Sleep in short slices so cancelling a 30-second risk backoff does not make
+/// the user wait for the full timer. Returns true when cancellation was seen.
+async fn wait_or_scan_cancel(cancel: &AtomicBool, duration: Duration) -> bool {
+    let start = Instant::now();
+    while start.elapsed() < duration {
+        if cancel.load(Ordering::SeqCst) {
+            return true;
+        }
+        let left = duration.saturating_sub(start.elapsed());
+        tokio::time::sleep(left.min(Duration::from_millis(100))).await;
+    }
+    cancel.load(Ordering::SeqCst)
+}
 
 pub fn normalize_root(root_input: &str) -> Result<PathBuf, String> {
     let trimmed = root_input.trim().trim_matches('"');
@@ -81,11 +100,24 @@ pub fn beijing_range(year: i32, month: Option<u8>) -> Result<(i64, i64), String>
     Ok((start_ts, end_ts))
 }
 
-struct ListingRound {
-    pages: u32,
+/// A validated page of the descending-by-created space listing. Page 1 may
+/// start with pinned posts (an out-of-order prefix); they are filtered by
+/// date separately and never participate in binary-search boundaries.
+#[derive(Clone)]
+struct PageView {
+    pn: u32,
+    ps: u32,
     count: u64,
-    items: BTreeMap<String, SpaceItem>,
+    pinned: Vec<SpaceItem>,
+    normal: Vec<SpaceItem>,
+    order_ok: bool,
+}
+
+struct TargetListing {
+    candidates: Vec<SpaceItem>,
     issues: Vec<String>,
+    reported_total: u64,
+    pages_read: u32,
 }
 
 struct DetailEntry {
@@ -95,6 +127,82 @@ struct DetailEntry {
 
 fn detail_in_range(pubdate: i64, start_ts: i64, end_ts: i64) -> bool {
     pubdate >= start_ts && pubdate < end_ts
+}
+
+fn video_page_url(bvid: &str) -> String {
+    format!("https://www.bilibili.com/video/{bvid}/")
+}
+
+#[derive(Clone)]
+struct ScanPreviewEmitter {
+    app: AppHandle,
+    scan_id: String,
+    seq: Arc<AtomicU64>,
+    emit_lock: Arc<Mutex<()>>,
+}
+
+impl ScanPreviewEmitter {
+    fn new(app: &AppHandle, scan_id: &str) -> Self {
+        Self { app: app.clone(), scan_id: scan_id.to_string(), seq: Arc::new(AtomicU64::new(0)), emit_lock: Arc::new(Mutex::new(())) }
+    }
+
+    fn emit(&self, source: &str, verified_at: Option<i64>, rows: Vec<ScanPreviewRow>) {
+        if rows.is_empty() {
+            return;
+        }
+        let _guard = self.emit_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let seq = self.seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let event = ScanPreviewEvent {
+            scan_id: self.scan_id.clone(),
+            seq,
+            source: source.to_string(),
+            verified_at,
+            rows,
+        };
+        let _ = self.app.emit("scan-preview", &event);
+    }
+}
+
+fn cached_preview_row(cached: &db::CachedPreview, now: i64) -> ScanPreviewRow {
+    ScanPreviewRow {
+        bvid: cached.bvid.clone(),
+        title: if cached.title.is_empty() { cached.bvid.clone() } else { cached.title.clone() },
+        pubdate: cached.pubdate,
+        page_url: video_page_url(&cached.bvid),
+        part_count: cached.part_count,
+        verified_at: Some(cached.fetched_at),
+        state: "cached".into(),
+        stale: now.saturating_sub(cached.fetched_at) > 24 * 3600,
+        reason: None,
+    }
+}
+
+fn list_preview_row(item: &SpaceItem) -> ScanPreviewRow {
+    ScanPreviewRow {
+        bvid: item.bvid.clone(),
+        title: if item.title.is_empty() { format!("{}（标题待核实）", item.bvid) } else { item.title.clone() },
+        pubdate: item.created,
+        page_url: video_page_url(&item.bvid),
+        part_count: 0,
+        verified_at: None,
+        state: "pending".into(),
+        stale: false,
+        reason: None,
+    }
+}
+
+fn detail_preview_row(detail: &VideoDetail, state: &str, reason: Option<String>, now: i64) -> ScanPreviewRow {
+    ScanPreviewRow {
+        bvid: detail.bvid.clone(),
+        title: if detail.title.is_empty() { format!("{}（标题待核实）", detail.bvid) } else { detail.title.clone() },
+        pubdate: detail.pubdate,
+        page_url: video_page_url(&detail.bvid),
+        part_count: detail.pages.len() as u32,
+        verified_at: Some(now),
+        state: state.to_string(),
+        stale: false,
+        reason,
+    }
 }
 
 #[derive(Clone)]
@@ -171,20 +279,23 @@ async fn fetch_detail_batch(
     start_ts: i64,
     end_ts: i64,
     detail_progress: &DetailProgress,
+    preview: &ScanPreviewEmitter,
     stop: &AtomicBool,
+    cancel: &AtomicBool,
 ) -> Vec<DetailOutcome> {
     let jobs = indices.into_iter().map(|idx| {
         let bvid = candidates[idx].bvid.clone();
         let detail_progress = detail_progress.clone();
+        let preview = preview.clone();
         async move {
-            if stop.load(Ordering::SeqCst) {
+            if stop.load(Ordering::SeqCst) || cancel.load(Ordering::SeqCst) {
                 return DetailOutcome { idx, result: None, skipped: true };
             }
             // The cache is written for future preview use only; it never
             // replaces the mandatory detail verification in this scan.
             let mut retry = 0usize;
             let detail_result: Result<VideoDetail, BiliError> = loop {
-                if stop.load(Ordering::SeqCst) {
+                if stop.load(Ordering::SeqCst) || cancel.load(Ordering::SeqCst) {
                     return DetailOutcome { idx, result: None, skipped: true };
                 }
                 match bili.view(&bvid).await {
@@ -220,15 +331,28 @@ async fn fetch_detail_batch(
                                 format!("网络或服务暂时异常，{} 秒后重试 {retry}/3…", wait)
                             },
                         );
-                        tokio::time::sleep(Duration::from_secs(wait)).await;
+                        if wait_or_scan_cancel(cancel, Duration::from_secs(wait)).await {
+                            return DetailOutcome { idx, result: None, skipped: true };
+                        }
                     }
                 }
             };
             if let Ok(detail) = &detail_result {
                 detail_progress.verified.fetch_add(1, Ordering::SeqCst);
-                if detail.owner_mid == uid && detail_in_range(detail.pubdate, start_ts, end_ts) {
+                let in_scope = detail.owner_mid == uid && detail_in_range(detail.pubdate, start_ts, end_ts);
+                if in_scope {
                     detail_progress.included.fetch_add(1, Ordering::SeqCst);
                 }
+                let (state, reason) = if detail.owner_mid != uid {
+                    ("removed", Some("详情发布者为其他 UID".to_string()))
+                } else if detail.pubdate <= 0 || detail.title.is_empty() {
+                    ("pending", Some("详情关键字段不足，待核实".to_string()))
+                } else if in_scope {
+                    ("confirmed", None)
+                } else {
+                    ("removed", Some("详情原始发布时间不在本期".to_string()))
+                };
+                preview.emit("detail", Some(db::now_ts()), vec![detail_preview_row(detail, state, reason, db::now_ts())]);
                 detail_progress.emit_progress("逐条核实详情与分 P");
             }
             DetailOutcome { idx, result: Some(detail_result), skipped: false }
@@ -278,6 +402,7 @@ fn emit(app: &AppHandle, p: &ScanProgress) {
 async fn retry_api<T, F, Fut>(
     app: &AppHandle,
     progress: &mut ScanProgress,
+    cancel: &AtomicBool,
     mut op: F,
 ) -> Result<T, BiliError>
 where
@@ -286,6 +411,9 @@ where
 {
     let mut retry = 0usize;
     loop {
+        if cancel.load(Ordering::SeqCst) {
+            return Err(BiliError::cancelled());
+        }
         match op().await {
             Ok(v) => return Ok(v),
             Err(e) => {
@@ -311,93 +439,244 @@ where
                     format!("网络或服务暂时异常，{} 秒后重试 {retry}/3…", wait)
                 };
                 emit(app, progress);
-                tokio::time::sleep(Duration::from_secs(wait)).await;
+                if wait_or_scan_cancel(cancel, Duration::from_secs(wait)).await {
+                    return Err(BiliError::cancelled());
+                }
             }
         }
     }
 }
 
-async fn listing_round(
+fn analyze_page(raw: &SpacePage, is_first: bool) -> PageView {
+    let mut normal = raw.items.clone();
+    let mut pinned = Vec::new();
+    if is_first && normal.len() >= 2 {
+        // The API has no explicit pin flag in vlist. A pinned old post appears
+        // as an out-of-order prefix on page 1; keep a small prefix separate.
+        let n = normal.len();
+        let mut k = n - 1;
+        while k > 0 && normal[k - 1].created >= normal[k].created {
+            k -= 1;
+        }
+        if k > 0 && k <= 3 {
+            pinned = normal[..k].to_vec();
+            normal = normal[k..].to_vec();
+        }
+    }
+    let mut order_ok = true;
+    if normal.iter().any(|i| i.created <= 0) || pinned.iter().any(|i| i.created <= 0) {
+        order_ok = false;
+    }
+    if normal.windows(2).any(|w| w[0].created < w[1].created) {
+        order_ok = false;
+    }
+    PageView { pn: raw.pn, ps: raw.ps, count: raw.count, pinned, normal, order_ok }
+}
+
+fn page_bounds(page: &PageView) -> Option<(i64, i64)> {
+    let newest = page.normal.first()?.created;
+    let oldest = page.normal.last()?.created;
+    Some((oldest, newest))
+}
+
+fn validate_target_page(page: &PageView, pn: u32, count: u64, expected_ps: u32, issues: &mut Vec<String>) -> bool {
+    let mut ok = true;
+    if page.pn != pn {
+        issues.push(format!("第 {pn} 页页码不符（返回 {}）", page.pn));
+        ok = false;
+    }
+    if page.count != count {
+        issues.push(format!("定位期间总数变化：第 {pn} 页 {count} → {}", page.count));
+        ok = false;
+    }
+    if expected_ps > 0 && page.ps > 0 && page.ps != expected_ps {
+        issues.push(format!("第 {pn} 页容量变化：{expected_ps} → {}", page.ps));
+        ok = false;
+    }
+    if !page.order_ok {
+        issues.push(format!("第 {pn} 页日期缺失或乱序，无法确认本期范围"));
+        ok = false;
+    }
+    if page.normal.is_empty() && count > 0 {
+        issues.push(format!("第 {pn} 页缺少普通投稿记录，无法确认本期范围"));
+        ok = false;
+    }
+    ok
+}
+
+async fn get_target_page(
     app: &AppHandle,
     bili: &BiliClient,
     progress: &mut ScanProgress,
     uid: u64,
-    round: u32,
-) -> Result<ListingRound, BiliError> {
-    let mut issues = Vec::new();
-    progress.stage = "pages".into();
-    progress.message = if round == 1 { "读取投稿第 1 页…".into() } else { "复查：重新读取投稿第 1 页…".into() };
+    pn: u32,
+    ps: u32,
+    cache: &mut BTreeMap<u32, PageView>,
+    last_request: &mut Option<Instant>,
+    preview: &ScanPreviewEmitter,
+    cached_bvids: &BTreeSet<String>,
+    start_ts: i64,
+    end_ts: i64,
+    cancel: &AtomicBool,
+    label: &str,
+) -> Result<PageView, BiliError> {
+    if let Some(page) = cache.get(&pn) {
+        return Ok(page.clone());
+    }
+    if let Some(last) = *last_request {
+        let gap = Duration::from_millis(PAGE_DELAY_MS).saturating_sub(last.elapsed());
+        if !gap.is_zero() && wait_or_scan_cancel(cancel, gap).await {
+            return Err(BiliError::cancelled());
+        }
+    }
+    if cancel.load(Ordering::SeqCst) {
+        return Err(BiliError::cancelled());
+    }
+    progress.stage = "locate".into();
+    progress.message = label.to_string();
     emit(app, progress);
-    let first = retry_api(app, progress, || bili.space_page(uid, 1, PAGE_SIZE)).await?;
-    let count = first.count;
-    let total_pages = if count == 0 { 1 } else { ((count + PAGE_SIZE as u64 - 1) / PAGE_SIZE as u64) as u32 };
-    if first.pn != 1 {
-        issues.push(format!("首页页码异常（返回 {}）", first.pn));
-    }
-    if first.ps != PAGE_SIZE && first.ps != 0 {
-        issues.push(format!("每页数量被平台改为 {}（期望 {PAGE_SIZE}）", first.ps));
-    }
-    let mut items: BTreeMap<String, SpaceItem> = BTreeMap::new();
-    let mut duplicates = 0u32;
-    for pn in 1..=total_pages {
-        let page = if pn == 1 {
-            first.clone()
-        } else {
-            progress.stage = "pages".into();
-            progress.message = format!(
-                "{}：读取投稿第 {pn}/{total_pages} 页（已读 {} 条）…",
-                if round == 1 { "扫描" } else { "复查" },
-                items.len()
-            );
-            emit(app, progress);
-            tokio::time::sleep(Duration::from_millis(PAGE_DELAY_MS)).await;
-            retry_api(app, progress, || bili.space_page(uid, pn, PAGE_SIZE)).await?
-        };
-        if page.pn != pn {
-            issues.push(format!("第 {pn} 页页码不符（返回 {}）", page.pn));
-        }
-        if page.count != count {
-            issues.push(format!("第 {pn} 页总数发生变化（{count} → {}）", page.count));
-        }
-        if page.items.is_empty() && pn < total_pages {
-            issues.push(format!("第 {pn} 页异常为空，但平台报告共 {count} 条"));
-        }
-        for item in page.items {
-            if items.contains_key(&item.bvid) {
-                duplicates += 1;
-            } else {
-                items.insert(item.bvid.clone(), item);
-            }
-        }
-        progress.pages_scanned = progress.pages_scanned.max(if round == 1 { pn } else { pn });
-        progress.raw_count = items.len() as u64;
-        progress.reported_total = count;
-        emit(app, progress);
-    }
-    if items.len() as u64 != count {
-        issues.push(format!(
-            "平台报告 {count} 条，逐页去重后得到 {} 条（相差 {} 条）",
-            items.len(),
-            count as i64 - items.len() as i64
-        ));
-    }
-    if duplicates > 0 {
-        issues.push(format!("列表中出现 {duplicates} 条重复 BVID"));
-    }
-    progress.pages_scanned = total_pages;
-    progress.raw_count = items.len() as u64;
-    progress.reported_total = count;
-    Ok(ListingRound { pages: total_pages, count, items, issues })
+    let raw = retry_api(app, progress, cancel, || bili.space_page(uid, pn, ps)).await?;
+    *last_request = Some(Instant::now());
+    let page = analyze_page(&raw, pn == 1);
+    cache.insert(pn, page.clone());
+    progress.pages_scanned = cache.len() as u32;
+    progress.reported_total = raw.count;
+    emit(app, progress);
+    let rows: Vec<ScanPreviewRow> = page
+        .pinned
+        .iter()
+        .chain(page.normal.iter())
+        .filter(|item| detail_in_range(item.created, start_ts, end_ts) && !cached_bvids.contains(&item.bvid))
+        .map(list_preview_row)
+        .collect();
+    preview.emit("list", None, rows);
+    Ok(page)
 }
 
-/// Scan all visible uploads (including collaborative submissions where the
-/// target UID is only a participant), then verify owner, original pubdate and
-/// pages via /view for every candidate. The list timestamp is only an ordering
-/// hint. Persist posts by the authoritative Beijing pubdate in the half-open range.
+async fn target_date_listing(
+    app: &AppHandle,
+    bili: &BiliClient,
+    progress: &mut ScanProgress,
+    uid: u64,
+    start_ts: i64,
+    end_ts: i64,
+    preview: &ScanPreviewEmitter,
+    cached_bvids: &BTreeSet<String>,
+    cancel: &AtomicBool,
+) -> Result<TargetListing, BiliError> {
+    let mut issues = Vec::new();
+    let mut cache: BTreeMap<u32, PageView> = BTreeMap::new();
+    let mut last_request: Option<Instant> = None;
+    progress.stage = "locate".into();
+    progress.message = "定位目标日期：读取投稿首页…".into();
+    emit(app, progress);
+    let first = get_target_page(
+        app, bili, progress, uid, 1, PAGE_SIZE, &mut cache, &mut last_request, preview, cached_bvids, start_ts, end_ts, cancel,
+        "定位目标日期：读取投稿首页…",
+    ).await?;
+    let count = first.count;
+    let actual_ps = if first.ps > 0 { first.ps } else { PAGE_SIZE };
+    let mut located_ok = validate_target_page(&first, 1, count, actual_ps, &mut issues);
+    if first.ps != PAGE_SIZE && first.ps != 0 {
+        issues.push(format!("实际每页容量为 {}（请求 {PAGE_SIZE}），按实际容量定位", first.ps));
+    }
+    let total_pages: u32 = if count == 0 { 0 } else { ((count + actual_ps as u64 - 1) / actual_ps as u64) as u32 };
+    if count == 0 && !(first.normal.is_empty() && first.pinned.is_empty()) {
+        issues.push("平台报告 0 条但首页仍有记录，本期范围未确认".into());
+        located_ok = false;
+    }
+    let mut start_page: Option<u32> = None;
+    let mut end_page: Option<u32> = None;
+    if located_ok && total_pages > 0 {
+        // First page whose oldest normal timestamp is < end_ts.
+        let mut lo = 1u32;
+        let mut hi = total_pages;
+        while lo <= hi {
+            let mid = lo + (hi - lo) / 2;
+            let label = format!("定位起始页：读取第 {mid}/{total_pages} 页…");
+            let page = get_target_page(
+                app, bili, progress, uid, mid, actual_ps, &mut cache, &mut last_request, preview, cached_bvids, start_ts, end_ts, cancel, &label,
+            ).await?;
+            if !validate_target_page(&page, mid, count, actual_ps, &mut issues) { located_ok = false; break; }
+            let Some((oldest, _)) = page_bounds(&page) else { located_ok = false; break; };
+            if oldest < end_ts {
+                start_page = Some(mid);
+                if mid == 1 { break; }
+                hi = mid - 1;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        if located_ok {
+            // Last page whose newest normal timestamp is >= start_ts.
+            let mut lo = 1u32;
+            let mut hi = total_pages;
+            while lo <= hi {
+                let mid = lo + (hi - lo) / 2;
+                let label = format!("定位结束页：读取第 {mid}/{total_pages} 页…");
+                let page = get_target_page(
+                    app, bili, progress, uid, mid, actual_ps, &mut cache, &mut last_request, preview, cached_bvids, start_ts, end_ts, cancel, &label,
+                ).await?;
+                if !validate_target_page(&page, mid, count, actual_ps, &mut issues) { located_ok = false; break; }
+                let Some((_, newest)) = page_bounds(&page) else { located_ok = false; break; };
+                if newest >= start_ts {
+                    end_page = Some(mid);
+                    lo = mid + 1;
+                } else {
+                    hi = mid - 1;
+                }
+            }
+        }
+        if located_ok {
+            if let (Some(s), Some(e)) = (start_page, end_page) {
+                if s <= e {
+                    for pn in s..=e {
+                        let label = format!("读取本期候选页：第 {pn} 页（范围 {s}–{e}）…");
+                        let page = get_target_page(
+                            app, bili, progress, uid, pn, actual_ps, &mut cache, &mut last_request, preview, cached_bvids, start_ts, end_ts, cancel, &label,
+                        ).await?;
+                        if !validate_target_page(&page, pn, count, actual_ps, &mut issues) { located_ok = false; break; }
+                    }
+                }
+            }
+        }
+    }
+    let mut candidates_by_bvid: BTreeMap<String, SpaceItem> = BTreeMap::new();
+    for page in cache.values() {
+        for item in page.pinned.iter().chain(page.normal.iter()) {
+            if detail_in_range(item.created, start_ts, end_ts) {
+                candidates_by_bvid.entry(item.bvid.clone()).or_insert_with(|| item.clone());
+            }
+        }
+    }
+    let mut candidates: Vec<SpaceItem> = candidates_by_bvid.into_values().collect();
+    candidates.sort_by(|a, b| b.created.cmp(&a.created).then(a.bvid.cmp(&b.bvid)));
+    let pages_read = cache.len() as u32;
+    progress.stage = "pages".into();
+    progress.pages_scanned = pages_read;
+    progress.reported_total = count;
+    progress.raw_count = candidates.len() as u64;
+    progress.message = format!(
+        "定位完成：本期候选 {} 条（目标页 {:?}–{:?}，实际读取 {} 个列表页）…",
+        candidates.len(), start_page, end_page, pages_read
+    );
+    emit(app, progress);
+    if !located_ok && issues.is_empty() {
+        issues.push("本期范围未确认".into());
+    }
+    Ok(TargetListing { candidates, issues, reported_total: count, pages_read })
+}
+
+/// v0.5 target-date scan: locate the requested Beijing interval by binary
+/// searching the descending-by-created space pages, read only intersecting
+/// pages (plus pinned posts), verify detail/pubdate only for list-date
+/// candidates, then persist those whose authoritative pubdate is in range.
 pub async fn scan_creator(
     app: &AppHandle,
     db: &Mutex<Connection>,
     bili: &BiliClient,
+    scan_id: &str,
+    cancel: &AtomicBool,
     uid: u64,
     year: i32,
     month: Option<u8>,
@@ -406,12 +685,34 @@ pub async fn scan_creator(
     if uid == 0 {
         return Err("UID 必须大于 0".into());
     }
+    let scan_id = if scan_id.trim().is_empty() { uuid::Uuid::new_v4().to_string() } else { scan_id.trim().to_string() };
     let (start_ts, end_ts) = beijing_range(year, month)?;
+    if cancel.load(Ordering::SeqCst) {
+        return Err(SCAN_CANCELLED.to_string());
+    }
+    let preview = ScanPreviewEmitter::new(app, &scan_id);
+    let now = db::now_ts();
+    // v0.4 first screen: query only local cache and emit before any directory
+    // check, network request or full-scan preparation. Cached rows are only a
+    // preview and are always re-verified below.
+    let cached_previews = match db.lock() {
+        Ok(conn) => db::list_cached_previews(&conn, "anonymous", uid, start_ts, end_ts).unwrap_or_default(),
+        Err(_) => Vec::new(),
+    };
+    let cached_bvids: BTreeSet<String> = cached_previews.iter().map(|c| c.bvid.clone()).collect();
+    preview.emit(
+        "cache",
+        Some(now),
+        cached_previews.iter().map(|c| cached_preview_row(c, now)).collect(),
+    );
+    if cancel.load(Ordering::SeqCst) {
+        return Err(SCAN_CANCELLED.to_string());
+    }
     let root = normalize_root(root_input)?;
     let root_text = root.to_string_lossy().to_string();
     let job_id = uuid::Uuid::new_v4().to_string();
     let mut progress = ScanProgress {
-        scan_id: job_id.clone(),
+        scan_id: scan_id.clone(),
         stage: "creator".into(),
         message: "确认 UP 主账号…".into(),
         pages_scanned: 0,
@@ -422,75 +723,44 @@ pub async fn scan_creator(
         included: 0,
     };
     emit(app, &progress);
-    let creator = retry_api(app, &mut progress, || bili.resolve_creator(uid))
+    let creator = retry_api(app, &mut progress, cancel, || bili.resolve_creator(uid))
         .await
-        .map_err(|e| e.user_message())?;
-
-    // Round 1: read every page to an explicit end.
-    let round1 = listing_round(app, bili, &mut progress, uid, 1)
-        .await
-        .map_err(|e| e.user_message())?;
-    let mut issues: Vec<String> = Vec::new();
-    issues.extend(round1.issues.iter().cloned());
-
-    // Round 2: without a server snapshot, compare the complete deduplicated ID set.
-    tokio::time::sleep(Duration::from_millis(ROUND_DELAY_MS)).await;
-    let round2_result = listing_round(app, bili, &mut progress, uid, 2).await;
-    let mut all_items: BTreeMap<String, SpaceItem> = round1.items.clone();
-    match round2_result {
-        Ok(round2) => {
-            issues.extend(round2.issues.iter().cloned());
-            if round2.count != round1.count {
-                issues.push(format!("两轮扫描总数不一致（{} → {}）", round1.count, round2.count));
-            }
-            let set1: BTreeSet<&String> = round1.items.keys().collect();
-            let set2: BTreeSet<&String> = round2.items.keys().collect();
-            let only1: Vec<&String> = set1.difference(&set2).copied().collect();
-            let only2: Vec<&String> = set2.difference(&set1).copied().collect();
-            if !only1.is_empty() || !only2.is_empty() {
-                issues.push(format!(
-                    "两轮投稿 ID 集合不一致（首轮独有 {} 条，复查独有 {} 条）",
-                    only1.len(), only2.len()
-                ));
-                if let Some(b) = only1.first() {
-                    issues.push(format!("首轮独有示例：{b}"));
-                }
-                if let Some(b) = only2.first() {
-                    issues.push(format!("复查独有示例：{b}"));
-                }
-            }
-            for (b, item) in round2.items {
-                all_items.entry(b).or_insert(item);
-            }
-        }
-        Err(e) => issues.push(format!("复查轮未完成：{}", e.user_message())),
+        .map_err(scan_api_error)?;
+    if cancel.load(Ordering::SeqCst) {
+        return Err(SCAN_CANCELLED.to_string());
     }
 
-    // Own uploads only. `mid` in vlist is the uploader; rows belonging to other
-    // uploaders are collaborations and are intentionally not downloaded.
-    let mut own_candidates: Vec<SpaceItem> = all_items
-        .values()
-        .filter(|i| i.mid == uid || i.mid == 0)
-        .cloned()
-        .collect();
-    own_candidates.sort_by(|a, b| b.created.cmp(&a.created).then(a.bvid.cmp(&b.bvid)));
-    let mut collab_excluded = all_items.len() as i64 - own_candidates.len() as i64;
-    let mut own_count = own_candidates.iter().filter(|item| item.mid == uid).count() as i64;
+    let listing = target_date_listing(
+        app, bili, &mut progress, uid, start_ts, end_ts, &preview, &cached_bvids, cancel,
+    ).await.map_err(scan_api_error)?;
+    if cancel.load(Ordering::SeqCst) {
+        return Err(SCAN_CANCELLED.to_string());
+    }
+    let mut issues: Vec<String> = listing.issues;
+    let own_candidates: Vec<SpaceItem> = listing.candidates;
+    let mut collab_excluded = 0i64;
+    let mut own_count = 0i64;
 
-    // v0.3 technical plan: the list `created` field has no equivalence
-    // guarantee for the original pubdate. It may order work, but every
-    // candidate must be verified via details before it can be classified.
+    // Only list-date candidates enter detail verification. No other page or
+    // out-of-range item is requested through /view.
     let initial_indices: Vec<usize> = (0..own_candidates.len()).collect();
     let detail_progress = DetailProgress::new(app, &progress, initial_indices.len() as u64);
-    detail_progress.emit_progress("逐条核实详情与分 P");
+    if initial_indices.is_empty() {
+        detail_progress.emit("details", "本期候选 0 条，无需请求详情…".into());
+    } else {
+        detail_progress.emit_progress("逐条核实本期候选详情与分 P");
+    }
     let stop = AtomicBool::new(false);
     let mut details_by_idx: Vec<Option<VideoDetail>> = vec![None; own_candidates.len()];
     let mut attempted = vec![false; own_candidates.len()];
 
     let outcomes = fetch_detail_batch(
-        bili, db, &own_candidates, initial_indices, uid, start_ts, end_ts, &detail_progress, &stop,
+        bili, db, &own_candidates, initial_indices, uid, start_ts, end_ts, &detail_progress, &preview, &stop, cancel,
     ).await;
     ingest_detail_outcomes(outcomes, &own_candidates, &mut details_by_idx, &mut attempted, &mut issues);
+    if cancel.load(Ordering::SeqCst) {
+        return Err(SCAN_CANCELLED.to_string());
+    }
 
     let mut included: Vec<DetailEntry> = Vec::new();
     for (item, detail) in own_candidates.iter().zip(details_by_idx.iter()) {
@@ -500,15 +770,10 @@ pub async fn scan_creator(
             continue;
         };
         if detail.owner_mid != uid {
-            if item.mid == uid {
-                own_count -= 1;
-            }
             collab_excluded += 1;
             continue;
         }
-        if item.mid == 0 {
-            own_count += 1;
-        }
+        own_count += 1;
         if detail.pubdate <= 0 || detail.title.is_empty() {
             issues.push(format!("{} 的详情缺少关键字段（发布时间或标题），已标为待核实", item.bvid));
             continue;
@@ -517,8 +782,6 @@ pub async fn scan_creator(
             included.push(DetailEntry { detail: detail.clone(), list_created: item.created });
         }
     }
-    own_count = own_count.max(0);
-    collab_excluded = collab_excluded.max(0);
     let verified_count = details_by_idx.iter().filter(|detail| detail.is_some()).count() as u64;
     let total_scheduled = detail_progress.to_verify.load(Ordering::SeqCst);
     included.sort_by(|a, b| a.detail.pubdate.cmp(&b.detail.pubdate).then(a.detail.bvid.cmp(&b.detail.bvid)));
@@ -533,6 +796,9 @@ pub async fn scan_creator(
         Some(if joined.chars().count() > 1500 { format!("{}…", joined.chars().take(1500).collect::<String>()) } else { joined })
     };
     {
+        if cancel.load(Ordering::SeqCst) {
+            return Err(SCAN_CANCELLED.to_string());
+        }
         let mut guard = db.lock().map_err(|_| "数据库锁异常".to_string())?;
         let root_id = db::put_root(&guard, &root_text)?;
         let tx = guard.transaction().map_err(db::db_err)?;
@@ -542,8 +808,8 @@ pub async fn scan_creator(
             params![
                 job_id, uid, creator.name, creator.avatar, year, month.map(|m| m as i64), start_ts, end_ts,
                 root_text, root_id, state, scan_complete as i64, issues_text,
-                round1.count as i64, round1.items.len() as i64, own_count, collab_excluded,
-                round1.pages as i64, now
+                listing.reported_total as i64, own_candidates.len() as i64, own_count, collab_excluded,
+                listing.pages_read as i64, now
             ],
         ).map_err(db::db_err)?;
         for entry in &included {
@@ -635,5 +901,47 @@ mod tests {
         assert!(detail_in_range(start, start, end));
         assert!(detail_in_range(end - 1, start, end));
         assert!(!detail_in_range(end, start, end));
+    }
+
+    #[tokio::test]
+    async fn cancellation_interrupts_scan_backoff_promptly() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let setter = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            setter.store(true, Ordering::SeqCst);
+        });
+        let started = Instant::now();
+        assert!(wait_or_scan_cancel(&cancel, Duration::from_secs(30)).await);
+        assert!(started.elapsed() < Duration::from_secs(2));
+        let already = AtomicBool::new(true);
+        assert!(wait_or_scan_cancel(&already, Duration::from_secs(1)).await);
+    }
+
+    fn scan_item(bvid: &str, created: i64) -> SpaceItem {
+        SpaceItem { bvid: bvid.into(), title: "t".into(), created, author: "a".into(), mid: 7, length: "0:01".into() }
+    }
+
+    #[test]
+    fn pinned_prefix_is_separated_and_does_not_affect_page_bounds() {
+        let raw = SpacePage {
+            pn: 1, ps: 40, count: 4,
+            items: vec![scan_item("pin", 100), scan_item("newest", 300), scan_item("middle", 200), scan_item("oldest", 150)],
+        };
+        let page = analyze_page(&raw, true);
+        assert!(page.order_ok);
+        assert_eq!(page.pinned.iter().map(|i| i.bvid.as_str()).collect::<Vec<_>>(), vec!["pin"]);
+        assert_eq!(page.normal.iter().map(|i| i.bvid.as_str()).collect::<Vec<_>>(), vec!["newest", "middle", "oldest"]);
+        assert_eq!(page_bounds(&page), Some((150, 300)));
+    }
+
+    #[test]
+    fn missing_dates_and_out_of_order_normal_pages_are_flagged() {
+        let reordered = SpacePage { pn: 2, ps: 40, count: 3, items: vec![scan_item("a", 100), scan_item("b", 200), scan_item("c", 50)] };
+        assert!(!analyze_page(&reordered, false).order_ok);
+        let missing = SpacePage { pn: 2, ps: 40, count: 3, items: vec![scan_item("a", 300), scan_item("b", 0), scan_item("c", 100)] };
+        assert!(!analyze_page(&missing, false).order_ok);
+        let equal_seconds = SpacePage { pn: 2, ps: 40, count: 2, items: vec![scan_item("a", 100), scan_item("b", 100)] };
+        assert!(analyze_page(&equal_seconds, false).order_ok);
     }
 }

@@ -4,9 +4,12 @@ import { isTauri } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 import type {
   Creator,
+  DeleteJobRequest,
+  DeleteJobResult,
   Diagnostics,
   JobOverview,
   JobSnapshot,
+  ScanPreviewEvent,
   ScanProgress,
 } from "./types";
 
@@ -27,7 +30,7 @@ export function errText(error: unknown): string {
 
 async function call<T>(command: string, args?: Record<string, unknown>): Promise<T> {
   if (!isTauri()) {
-    throw new Error("此操作需要在「视频归档」桌面应用中进行（当前是浏览器预览）。");
+    throw new Error("此操作需要在「帧匣 FrameDock」桌面应用中进行（当前是浏览器预览）。");
   }
   try {
     return await invoke<T>(command, args);
@@ -39,10 +42,13 @@ async function call<T>(command: string, args?: Record<string, unknown>): Promise
 export const api = {
   searchCreator: (query: string) => call<Creator[]>("search_creator", { query }),
   resolveCreator: (uid: number) => call<Creator>("resolve_creator", { uid }),
-  scanCreator: (uid: number, year: number, month: number | null, root: string) =>
-    call<JobSnapshot>("scan_creator", { uid, year, month, root }),
+  scanCreator: (scanId: string, uid: number, year: number, month: number | null, root: string) =>
+    call<JobSnapshot>("scan_creator", { scanId, uid, year, month, root }),
+  cancelScan: (scanId: string) => call<void>("cancel_scan", { scanId }),
   getJobSnapshot: (jobId: string) => call<JobSnapshot>("get_job_snapshot", { jobId }),
   listJobs: () => call<JobOverview[]>("list_jobs"),
+  deleteJobRecords: (items: DeleteJobRequest[]) =>
+    call<DeleteJobResult>("delete_job_records", { items }),
   startJob: (jobId: string, mode: "download" | "export_only", quality?: { minQuality: number; upgradeExisting: boolean }) =>
     call<JobSnapshot>("start_job", {
       jobId,
@@ -66,6 +72,11 @@ export function onJobUpdated(handler: (snapshot: JobSnapshot) => void): Promise<
 export function onScanProgress(handler: (progress: ScanProgress) => void): Promise<UnlistenFn> {
   if (!isTauri()) return Promise.resolve(() => undefined);
   return listen<ScanProgress>("scan-progress", (event) => handler(event.payload));
+}
+
+export function onScanPreview(handler: (event: ScanPreviewEvent) => void): Promise<UnlistenFn> {
+  if (!isTauri()) return Promise.resolve(() => undefined);
+  return listen<ScanPreviewEvent>("scan-preview", (event) => handler(event.payload));
 }
 
 export async function chooseDirectory(defaultPath?: string): Promise<string | null> {

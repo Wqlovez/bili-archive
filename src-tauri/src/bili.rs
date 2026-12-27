@@ -39,6 +39,7 @@ pub enum ErrorKind {
     Network,
     Parse,
     Api,
+    Cancelled,
 }
 
 #[derive(Debug, Clone)]
@@ -62,6 +63,9 @@ impl BiliError {
     }
     pub fn api(code: i64, message: impl Into<String>, http: Option<u16>) -> Self {
         Self { kind: ErrorKind::Api, message: message.into(), code: Some(code), http, wait_secs: None }
+    }
+    pub fn cancelled() -> Self {
+        Self { kind: ErrorKind::Cancelled, message: "扫描已取消".into(), code: None, http: None, wait_secs: None }
     }
     pub fn is_risk(&self) -> bool {
         self.kind == ErrorKind::Risk
@@ -101,6 +105,7 @@ impl BiliError {
                     format!("B 站返回错误：{}。", self.message)
                 }
             }
+            ErrorKind::Cancelled => "扫描已取消".into(),
         }
     }
 }

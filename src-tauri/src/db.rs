@@ -52,6 +52,7 @@ pub fn open_db(path: &std::path::Path) -> Result<Connection, String> {
             own_count INTEGER NOT NULL DEFAULT 0,
             collab_excluded INTEGER NOT NULL DEFAULT 0,
             pages_scanned INTEGER NOT NULL DEFAULT 0,
+            revision INTEGER NOT NULL DEFAULT 1,
             created_at INTEGER NOT NULL,
             updated_at INTEGER NOT NULL
         );
@@ -138,7 +139,12 @@ pub fn open_db(path: &std::path::Path) -> Result<Connection, String> {
         CREATE TABLE IF NOT EXISTS video_detail_cache (
             bvid TEXT PRIMARY KEY,
             detail_json TEXT NOT NULL,
-            fetched_at INTEGER NOT NULL
+            fetched_at INTEGER NOT NULL,
+            identity TEXT NOT NULL DEFAULT 'anonymous',
+            owner_mid INTEGER,
+            pubdate INTEGER,
+            data_version INTEGER NOT NULL DEFAULT 0,
+            schema_version INTEGER NOT NULL DEFAULT 1
         );
         "#,
     )
@@ -146,6 +152,7 @@ pub fn open_db(path: &std::path::Path) -> Result<Connection, String> {
     // Additive migrations for databases created by earlier v0.1 builds.
     ensure_column(&conn, "jobs", "min_quality", "INTEGER NOT NULL DEFAULT 0")?;
     ensure_column(&conn, "jobs", "upgrade_existing", "INTEGER NOT NULL DEFAULT 0")?;
+    ensure_column(&conn, "jobs", "revision", "INTEGER NOT NULL DEFAULT 1")?;
     ensure_column(&conn, "parts", "target_quality", "TEXT")?;
     ensure_column(&conn, "parts", "source_kind", "TEXT")?;
     ensure_column(&conn, "parts", "quality_note", "TEXT")?;
@@ -160,7 +167,50 @@ pub fn open_db(path: &std::path::Path) -> Result<Connection, String> {
     ensure_column(&conn, "files", "video_bitrate", "INTEGER")?;
     ensure_column(&conn, "files", "audio_bitrate", "INTEGER")?;
     ensure_column(&conn, "files", "source_kind", "TEXT")?;
+    ensure_column(&conn, "video_detail_cache", "identity", "TEXT NOT NULL DEFAULT 'anonymous'")?;
+    ensure_column(&conn, "video_detail_cache", "owner_mid", "INTEGER")?;
+    ensure_column(&conn, "video_detail_cache", "pubdate", "INTEGER")?;
+    ensure_column(&conn, "video_detail_cache", "data_version", "INTEGER NOT NULL DEFAULT 0")?;
+    ensure_column(&conn, "video_detail_cache", "schema_version", "INTEGER NOT NULL DEFAULT 1")?;
+    backfill_video_detail_cache(&conn)?;
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_video_detail_cache_scope ON video_detail_cache(identity, owner_mid, pubdate);",
+    ).map_err(db_err)?;
+    // Every write to a job (state, manifest, recovery marker, policy, etc.)
+    // bumps its optimistic revision. The revision-only inner UPDATE does not
+    // re-fire the trigger because NEW.revision = OLD.revision is then false.
+    conn.execute_batch(
+        "CREATE TRIGGER IF NOT EXISTS trg_jobs_revision AFTER UPDATE ON jobs
+         WHEN NEW.revision = OLD.revision
+         BEGIN
+             UPDATE jobs SET revision = OLD.revision + 1 WHERE job_id = NEW.job_id;
+         END;",
+    ).map_err(db_err)?;
     Ok(conn)
+}
+
+/// v0.4 cache scope/columns are additive. Old v0.1-v0.3 rows were only ever
+/// written from the anonymous session, so reclaim their publisher/time fields
+/// from detail_json and keep their original fetched_at. Unparseable rows are
+/// left with NULL owner and therefore never shown across accounts.
+fn backfill_video_detail_cache(conn: &Connection) -> Result<(), String> {
+    let mut stmt = conn
+        .prepare("SELECT bvid, detail_json FROM video_detail_cache WHERE owner_mid IS NULL OR pubdate IS NULL")
+        .map_err(db_err)?;
+    let rows: Vec<(String, String)> = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .map_err(db_err)?
+        .filter_map(Result::ok)
+        .collect();
+    for (bvid, json) in rows {
+        if let Ok(detail) = serde_json::from_str::<VideoDetail>(&json) {
+            conn.execute(
+                "UPDATE video_detail_cache SET identity='anonymous', owner_mid=?2, pubdate=?3, data_version=COALESCE(data_version,0), schema_version=COALESCE(schema_version,1) WHERE bvid=?1 AND owner_mid IS NULL",
+                params![bvid, detail.owner_mid as i64, detail.pubdate],
+            ).map_err(db_err)?;
+        }
+    }
+    Ok(())
 }
 
 fn ensure_column(conn: &Connection, table: &str, column: &str, ddl: &str) -> Result<(), String> {
@@ -222,12 +272,58 @@ pub fn get_cached_video_detail(conn: &Connection, bvid: &str, now: i64, ttl_secs
 pub fn put_cached_video_detail(conn: &Connection, bvid: &str, detail: &VideoDetail, now: i64) -> Result<(), String> {
     let json = serde_json::to_string(detail).map_err(|e| format!("详情缓存序列化失败：{e}"))?;
     conn.execute(
-        "INSERT INTO video_detail_cache(bvid, detail_json, fetched_at) VALUES (?1,?2,?3)
-         ON CONFLICT(bvid) DO UPDATE SET detail_json=excluded.detail_json, fetched_at=excluded.fetched_at",
-        params![bvid, json, now],
+        "INSERT INTO video_detail_cache(bvid, detail_json, fetched_at, identity, owner_mid, pubdate, data_version, schema_version)
+         VALUES (?1,?2,?3,'anonymous',?4,?5,0,1)
+         ON CONFLICT(bvid) DO UPDATE SET detail_json=excluded.detail_json, fetched_at=excluded.fetched_at, identity='anonymous', owner_mid=excluded.owner_mid, pubdate=excluded.pubdate, data_version=0, schema_version=1",
+        params![bvid, json, now, detail.owner_mid as i64, detail.pubdate],
     )
     .map_err(db_err)?;
     Ok(())
+}
+
+#[derive(Debug, Clone)]
+pub struct CachedPreview {
+    pub bvid: String,
+    pub title: String,
+    pub pubdate: i64,
+    pub part_count: u32,
+    pub fetched_at: i64,
+}
+
+/// v0.4 first-screen cache preview: same anonymous scope, publisher UID and
+/// Beijing half-open interval, ordered by pubdate then BVID. This is only a
+/// local preview; every row still goes through /view during this scan.
+pub fn list_cached_previews(
+    conn: &Connection, identity: &str, uid: u64, start_ts: i64, end_ts: i64,
+) -> Result<Vec<CachedPreview>, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT bvid, detail_json, fetched_at FROM video_detail_cache
+             WHERE identity=?1 AND owner_mid=?2 AND pubdate>=?3 AND pubdate<?4
+             ORDER BY pubdate ASC, bvid ASC",
+        )
+        .map_err(db_err)?;
+    let rows = stmt
+        .query_map(params![identity, uid as i64, start_ts, end_ts], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?))
+        })
+        .map_err(db_err)?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (bvid, json, fetched_at) = row.map_err(db_err)?;
+        let Ok(detail) = serde_json::from_str::<VideoDetail>(&json) else { continue; };
+        if detail.owner_mid != uid || detail.pubdate < start_ts || detail.pubdate >= end_ts {
+            continue;
+        }
+        out.push(CachedPreview {
+            bvid,
+            title: detail.title.clone(),
+            pubdate: detail.pubdate,
+            part_count: detail.pages.len() as u32,
+            fetched_at,
+        });
+    }
+    Ok(out)
 }
 
 fn job_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Job> {
@@ -257,6 +353,9 @@ fn job_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Job> {
         own_count: row.get::<_, i64>("own_count")? as u64,
         collab_excluded: row.get::<_, i64>("collab_excluded")? as u64,
         pages_scanned: row.get::<_, i64>("pages_scanned")? as u32,
+        revision: row.get::<_, i64>("revision")?,
+        can_delete: false,
+        blocked_reason: None,
         created_at: row.get("created_at")?,
         updated_at: row.get("updated_at")?,
     })
@@ -688,6 +787,88 @@ pub fn list_overviews(conn: &Connection) -> Result<Vec<JobOverview>, String> {
     Ok(out)
 }
 
+/// v0.6: decide whether a task record may be deleted. Only the local job row
+/// and its dependent videos/parts are removed; files, roots and history
+/// caches are intentionally outside this check.
+pub fn deletion_block_reason(state: &str, is_active: bool) -> Option<String> {
+    if is_active {
+        return Some("后台仍占用此任务，请等待结束或先取消任务".into());
+    }
+    match state {
+        "running" => Some("任务正在运行或写入，请等待结束或先取消任务".into()),
+        "paused" | "waiting_resume" => Some("任务已暂停或等待恢复，请先继续完成或明确取消任务".into()),
+        "manifest_pending" => Some("清单待更新，请先同步清单、另存或恢复后再删除".into()),
+        "completed" | "exported" | "cancelled" | "preview" | "incomplete"
+        | "partial" | "failed" | "restricted" | "below_target" => None,
+        _ => Some("此任务状态未知，暂不允许删除".into()),
+    }
+}
+
+/// Delete explicitly selected task records atomically. Each item carries the
+/// revision the user saw; any missing/changed/blocked item rolls back the
+/// whole batch. Never accepts paths and never touches roots/files/cache or the
+/// filesystem. `active_job_id` is the job currently holding the scheduler.
+pub fn delete_job_records(
+    conn: &mut Connection, items: &[DeleteJobRequest], active_job_id: Option<&str>,
+) -> Result<DeleteJobResult, String> {
+    if items.is_empty() {
+        return Err("没有选择要删除的任务记录".into());
+    }
+    let mut unique: Vec<&DeleteJobRequest> = Vec::new();
+    for item in items {
+        if item.job_id.trim().is_empty() {
+            return Err("任务记录编号为空".into());
+        }
+        if item.revision <= 0 {
+            return Err("任务记录版本无效，请刷新列表后重新确认".into());
+        }
+        if let Some(existing) = unique.iter().find(|x| x.job_id == item.job_id) {
+            if existing.revision != item.revision {
+                return Err("同一任务出现了不同的记录版本，请刷新列表后重新确认".into());
+            }
+        } else {
+            unique.push(item);
+        }
+    }
+    let tx = conn.transaction().map_err(db_err)?;
+    let mut deleted = Vec::with_capacity(unique.len());
+    for item in unique {
+        let row: Option<(i64, String)> = tx
+            .query_row(
+                "SELECT revision,state FROM jobs WHERE job_id=?1",
+                params![item.job_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(db_err)?;
+        let Some((revision, state)) = row else {
+            return Err(format!("任务记录已不存在：{}。请刷新列表后重试。", short_job(item.job_id.as_str())));
+        };
+        if revision != item.revision {
+            return Err(format!(
+                "任务 {} 的记录已更新（版本 {} → {}），请刷新列表后重新确认",
+                short_job(item.job_id.as_str()), item.revision, revision
+            ));
+        }
+        if let Some(reason) = deletion_block_reason(&state, active_job_id == Some(item.job_id.as_str())) {
+            return Err(format!("任务 {} 暂不能删除：{reason}", short_job(item.job_id.as_str())));
+        }
+        let affected = tx
+            .execute("DELETE FROM jobs WHERE job_id=?1 AND revision=?2", params![item.job_id, item.revision])
+            .map_err(db_err)?;
+        if affected != 1 {
+            return Err(format!("任务 {} 删除时记录已变化，整批未提交", short_job(item.job_id.as_str())));
+        }
+        deleted.push(item.job_id.clone());
+    }
+    tx.commit().map_err(db_err)?;
+    Ok(DeleteJobResult { deleted_ids: deleted })
+}
+
+fn short_job(job_id: &str) -> String {
+    job_id.chars().take(8).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -738,6 +919,108 @@ mod tests {
         assert_eq!(hit.pages[0].cid, 987654);
         assert_eq!(hit.owner_mid, 10086);
         assert!(get_cached_video_detail(&conn, &detail.bvid, 1_001 + 12 * 3600, 12 * 3600).is_none());
+        drop(conn);
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn cached_preview_is_scoped_by_identity_uid_and_beijing_range() {
+        let p = std::env::temp_dir().join(format!("bili-db-preview-test-{}.db", uuid::Uuid::new_v4()));
+        let conn = open_db(&p).unwrap();
+        let make = |bvid: &str, owner: u64, pubdate: i64| VideoDetail {
+            bvid: bvid.into(), title: format!("标题 {bvid}"), pubdate, owner_mid: owner, owner_name: "UP".into(),
+            aid: 1, duration: 10, cover: String::new(),
+            pages: vec![crate::bili::VideoPage { cid: 1, page: 1, part: "P1".into(), duration: 10 }],
+            pages_known: true,
+        };
+        put_cached_video_detail(&conn, "BV1b", &make("BV1b", 10086, 200), 1000).unwrap();
+        put_cached_video_detail(&conn, "BV1a", &make("BV1a", 10086, 100), 1000).unwrap();
+        put_cached_video_detail(&conn, "BV1out", &make("BV1out", 10086, 300), 1000).unwrap();
+        put_cached_video_detail(&conn, "BV1other", &make("BV1other", 999, 200), 1000).unwrap();
+        let rows = list_cached_previews(&conn, "anonymous", 10086, 100, 300).unwrap();
+        assert_eq!(rows.iter().map(|r| r.bvid.as_str()).collect::<Vec<_>>(), vec!["BV1a", "BV1b"]);
+        assert_eq!(rows[1].part_count, 1);
+        assert!(list_cached_previews(&conn, "other-identity", 10086, 100, 300).unwrap().is_empty());
+        // Half-open interval: pubdate 300 is excluded from [100,300) and included in [300,400).
+        let next = list_cached_previews(&conn, "anonymous", 10086, 300, 400).unwrap();
+        assert_eq!(next.iter().map(|r| r.bvid.as_str()).collect::<Vec<_>>(), vec!["BV1out"]);
+        assert!(list_cached_previews(&conn, "anonymous", 10086, 301, 400).unwrap().is_empty());
+        drop(conn);
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn delete_job_records_is_atomic_cascades_and_preserves_files_cache() {
+        let p = std::env::temp_dir().join(format!("bili-db-delete-test-{}.db", uuid::Uuid::new_v4()));
+        let mut conn = open_db(&p).unwrap();
+        let root = put_root(&conn, "D:\\FrameDock-delete-test-root").unwrap();
+        conn.execute(
+            "INSERT INTO files(root_id,bvid,cid,rel_path,size,sha256,verified_at) VALUES (?1,'BV1keep',1,'keep.mp4',10,'abc',1)",
+            params![root],
+        ).unwrap();
+        let detail = VideoDetail {
+            bvid: "BV1keep".into(), title: "保留缓存".into(), pubdate: 1, owner_mid: 100, owner_name: "UP".into(),
+            aid: 1, duration: 1, cover: String::new(), pages: vec![], pages_known: true,
+        };
+        put_cached_video_detail(&conn, &detail.bvid, &detail, 1).unwrap();
+        let make_job = |conn: &Connection, id: &str, state: &str| {
+            conn.execute(
+                "INSERT INTO jobs(job_id,uid,creator_name,year,month,start_ts,end_ts,state,root_id,scan_complete,created_at,updated_at) VALUES (?1,100,'UP',2026,12,1,2,?2,?3,1,1,1)",
+                params![id, state, root],
+            ).unwrap();
+            conn.execute("INSERT INTO videos(job_id,bvid,title,pubdate,owner_uid,owner_name,page_url) VALUES (?1,'BVchild','t',1,100,'UP','p')", params![id]).unwrap();
+            conn.execute("INSERT INTO parts(job_id,bvid,cid,p_index,part_title,page_url) VALUES (?1,'BVchild',1,1,'p1','p')", params![id]).unwrap();
+        };
+        make_job(&conn, "jobA", "completed");
+        make_job(&conn, "jobB", "exported");
+        make_job(&conn, "jobP", "paused");
+        make_job(&conn, "jobE", "cancelled");
+        let revision = |conn: &Connection, id: &str| -> i64 {
+            conn.query_row("SELECT revision FROM jobs WHERE job_id=?1", params![id], |r| r.get(0)).unwrap()
+        };
+        assert_eq!(revision(&conn, "jobA"), 1);
+        conn.execute("UPDATE jobs SET updated_at=99 WHERE job_id='jobA'", []).unwrap();
+        assert_eq!(revision(&conn, "jobA"), 2);
+        // The old revision of A conflicts and rolls back the whole batch.
+        let stale = delete_job_records(&mut conn, &[
+            DeleteJobRequest { job_id: "jobA".into(), revision: 1 },
+            DeleteJobRequest { job_id: "jobB".into(), revision: 1 },
+        ], None).unwrap_err();
+        assert!(stale.contains("已更新"));
+        assert_eq!(revision(&conn, "jobA"), 2);
+        assert_eq!(revision(&conn, "jobB"), 1);
+        // Valid batch removes only jobs and cascades videos/parts.
+        let result = delete_job_records(&mut conn, &[
+            DeleteJobRequest { job_id: "jobA".into(), revision: 2 },
+            DeleteJobRequest { job_id: "jobB".into(), revision: 1 },
+            DeleteJobRequest { job_id: "jobB".into(), revision: 1 }, // duplicate IDs are de-duplicated
+        ], None).unwrap();
+        assert_eq!(result.deleted_ids, vec!["jobA", "jobB"]);
+        let count = |c: &Connection, sql: &str| -> i64 { c.query_row(sql, [], |r| r.get(0)).unwrap() };
+        assert_eq!(count(&conn, "SELECT COUNT(*) FROM jobs"), 2);
+        assert_eq!(count(&conn, "SELECT COUNT(*) FROM videos"), 2);
+        assert_eq!(count(&conn, "SELECT COUNT(*) FROM parts"), 2);
+        assert_eq!(count(&conn, "SELECT COUNT(*) FROM files"), 1);
+        assert_eq!(count(&conn, "SELECT COUNT(*) FROM roots"), 1);
+        assert_eq!(count(&conn, "SELECT COUNT(*) FROM video_detail_cache"), 1);
+        // Blocked paused job must roll back an otherwise deletable job.
+        let blocked = delete_job_records(&mut conn, &[
+            DeleteJobRequest { job_id: "jobE".into(), revision: 1 },
+            DeleteJobRequest { job_id: "jobP".into(), revision: 1 },
+        ], None).unwrap_err();
+        assert!(blocked.contains("暂不能删除"));
+        assert_eq!(revision(&conn, "jobE"), 1);
+        assert_eq!(revision(&conn, "jobP"), 1);
+        // An active scheduler slot blocks even an otherwise allowed state.
+        let active = delete_job_records(&mut conn, &[DeleteJobRequest { job_id: "jobE".into(), revision: 1 }], Some("jobE")).unwrap_err();
+        assert!(active.contains("后台仍占用"));
+        assert_eq!(revision(&conn, "jobE"), 1);
+        let ok = delete_job_records(&mut conn, &[DeleteJobRequest { job_id: "jobE".into(), revision: 1 }], None).unwrap();
+        assert_eq!(ok.deleted_ids, vec!["jobE"]);
+        assert!(delete_job_records(&mut conn, &[], None).is_err());
+        assert!(delete_job_records(&mut conn, &[DeleteJobRequest { job_id: "missing".into(), revision: 1 }], None).is_err());
+        assert_eq!(revision(&conn, "jobP"), 1);
+        assert_eq!(count(&conn, "SELECT COUNT(*) FROM files"), 1);
         drop(conn);
         let _ = std::fs::remove_file(&p);
     }

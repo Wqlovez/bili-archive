@@ -49,6 +49,9 @@ export interface Job {
   ownCount: number;
   collabExcluded: number;
   pagesScanned: number;
+  revision: number;
+  canDelete: boolean;
+  blockedReason: string | null;
   createdAt: number;
   updatedAt: number;
 }
@@ -97,6 +100,12 @@ export interface VideoView {
   restrictedParts: number;
   explanation: string;
   parts: PartView[];
+  preview?: {
+    state: "cached" | "pending" | "confirmed";
+    verifiedAt: number | null;
+    stale: boolean;
+    reason: string | null;
+  };
 }
 
 export interface Summary {
@@ -129,6 +138,15 @@ export interface JobOverview {
   summary: Summary;
 }
 
+export interface DeleteJobRequest {
+  jobId: string;
+  revision: number;
+}
+
+export interface DeleteJobResult {
+  deletedIds: string[];
+}
+
 export interface ScanProgress {
   scanId: string;
   stage: string;
@@ -139,6 +157,26 @@ export interface ScanProgress {
   verified: number;
   toVerify: number;
   included: number;
+}
+
+export interface ScanPreviewRow {
+  bvid: string;
+  title: string;
+  pubdate: number;
+  pageUrl: string;
+  partCount: number;
+  verifiedAt: number | null;
+  state: "cached" | "pending" | "confirmed" | "removed";
+  stale: boolean;
+  reason: string | null;
+}
+
+export interface ScanPreviewEvent {
+  scanId: string;
+  seq: number;
+  source: "cache" | "list" | "detail" | string;
+  verifiedAt: number | null;
+  rows: ScanPreviewRow[];
 }
 
 export interface Diagnostics {

@@ -154,7 +154,7 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onKeydown));
           </div>
 
           <footer class="dialog-foot">
-            <span class="version">视频归档 · v{{ diagnostics?.appVersion || "0.1.0" }}</span>
+            <span class="version">帧匣 FrameDock · B 站批量下载器 · v{{ diagnostics?.appVersion || "0.1.0" }}</span>
             <button class="primary-small" type="button" @click="emit('close')">关闭</button>
           </footer>
         </section>

@@ -49,14 +49,26 @@ async fn resolve_creator(uid: u64, state: State<'_, AppState>) -> Result<Creator
 async fn scan_creator(
     app: AppHandle,
     state: State<'_, AppState>,
+    scan_id: Option<String>,
     uid: u64,
     year: i32,
     month: Option<u8>,
     root: String,
 ) -> Result<JobSnapshot, String> {
-    let snapshot = scan::scan_creator(&app, &state.inner.db, &state.inner.bili, uid, year, month, &root).await?;
+    let scan_id = scan_id
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    let cancel = state.try_begin_scan(&scan_id)?;
+    let result = scan::scan_creator(&app, &state.inner.db, &state.inner.bili, &scan_id, &cancel, uid, year, month, &root).await;
+    state.finish_scan(&scan_id);
+    let snapshot = result?;
     let _ = state.broadcast(&snapshot.job.job_id);
     Ok(state.snapshot(&snapshot.job.job_id).unwrap_or(snapshot))
+}
+
+#[tauri::command]
+fn cancel_scan(scan_id: String, state: State<'_, AppState>) -> Result<(), String> {
+    state.cancel_scan(&scan_id)
 }
 
 #[tauri::command]
@@ -66,8 +78,14 @@ fn get_job_snapshot(job_id: String, state: State<'_, AppState>) -> Result<JobSna
 
 #[tauri::command]
 fn list_jobs(state: State<'_, AppState>) -> Result<Vec<JobOverview>, String> {
-    let conn = state.lock_db()?;
-    db::list_overviews(&conn)
+    state.list_jobs()
+}
+
+#[tauri::command]
+fn delete_job_records(
+    items: Vec<crate::model::DeleteJobRequest>, state: State<'_, AppState>,
+) -> Result<crate::model::DeleteJobResult, String> {
+    state.delete_job_records(&items)
 }
 
 #[tauri::command]
@@ -182,6 +200,7 @@ pub fn run() {
                     bili: bili::BiliClient::new(),
                     tools,
                     active: Mutex::new(None),
+                    scan_control: Mutex::new(None),
                     speed: Mutex::new(None),
                     data_dir,
                     db_path,
@@ -195,8 +214,10 @@ pub fn run() {
             search_creator,
             resolve_creator,
             scan_creator,
+            cancel_scan,
             get_job_snapshot,
             list_jobs,
+            delete_job_records,
             start_job,
             pause_job,
             resume_job,
@@ -208,5 +229,5 @@ pub fn run() {
             open_external_url,
         ])
         .run(tauri::generate_context!())
-        .expect("error while running Bili Archive");
+        .expect("error while running FrameDock");
 }

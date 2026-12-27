@@ -22,7 +22,8 @@ function percent(video: VideoView): number {
 function tone(video: VideoView): "done" | "active" | "failed" | "paused" | "idle" | "cancelled" {
   switch (video.state) {
     case "done": return "done";
-    case "downloading": return "active";
+    case "downloading":
+    case "preview-confirmed": return "active";
     case "failed":
     case "partial":
     case "restricted":
@@ -64,7 +65,9 @@ async function openVideo(url: string) {
           </div>
           <div class="cell date-cell" role="cell">{{ video.dateText }}</div>
           <div class="cell progress-cell" role="cell" :title="video.explanation">
+            <span v-if="video.preview" class="preview-label">{{ video.preview.state === "confirmed" ? "本轮已确认" : video.preview.state === "cached" ? "本地缓存" : "待核实" }}</span>
             <div
+              v-else
               class="progress-track"
               role="progressbar"
               :aria-label="`${video.title} 下载进度`"
@@ -74,7 +77,7 @@ async function openVideo(url: string) {
             >
               <div class="progress-fill" :style="{ width: `${percent(video)}%` }"></div>
             </div>
-            <span class="progress-text">{{ percent(video) }}%</span>
+            <span v-if="!video.preview" class="progress-text">{{ percent(video) }}%</span>
           </div>
           <div class="cell status-cell" role="cell" :title="video.explanation">
             <span class="status-dot" aria-hidden="true"></span>
@@ -85,8 +88,8 @@ async function openVideo(url: string) {
 
       <div v-else-if="scanning" class="table-empty scanning-empty">
         <span class="large-spinner" aria-hidden="true"></span>
-        <div class="empty-title">正在核对投稿列表与分 P</div>
-        <p class="empty-copy">正在逐页读取并复查账号投稿，请稍候。不会在清单核实前下载任何视频。</p>
+        <div class="empty-title">正在定位目标日期并核实本期投稿</div>
+        <p class="empty-copy">只读取目标日期范围内的候选并核实详情，不遍历无关页面。不会在清单核实前下载任何视频。</p>
       </div>
 
       <div v-else-if="!jobExists" class="table-empty">
@@ -201,6 +204,8 @@ async function openVideo(url: string) {
 .tone-cancelled .progress-fill { background: #a6b3c7; }
 .tone-idle .progress-fill { background: transparent; }
 .progress-text { flex: 0 0 46px; text-align: right; font-size: 16px; font-weight: 600; color: #43536b; font-variant-numeric: tabular-nums; }
+.preview-label { flex: 1 1 auto; font-size: 14px; font-weight: 600; color: #687b96; background: #f1f5fb; border-radius: 7px; padding: 4px 9px; text-align: center; }
+.tone-active .preview-label { background: #eaf2ff; color: #1e5edc; }
 .tone-active .progress-text { color: #1e5edc; }
 .tone-done .progress-text { color: #0f9465; }
 .status-cell { display: flex; align-items: center; gap: 9px; font-size: 16px; font-weight: 500; color: #526783; white-space: nowrap; }
